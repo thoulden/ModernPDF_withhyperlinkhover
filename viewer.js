@@ -151,6 +151,284 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = isExtension
         this.goToDestination(dest);
       }
     };
+
+    // ─────────────────────────────────────────────────────────────────────────────
+    // Link Hover Preview Feature
+    // Shows a preview tooltip when hovering over internal PDF links (footnotes,
+    // equations, etc.) and displays the URL for external links.
+    // ─────────────────────────────────────────────────────────────────────────────
+
+    const linkPreview = {
+      container: null,
+      canvas: null,
+      urlEl: null,
+      loadingEl: null,
+      hoverTimeout: null,
+      currentLink: null,
+      previewCache: new Map(),
+      HOVER_DELAY: 200,          // ms before showing preview
+      PREVIEW_SCALE: 0.5,        // scale factor for preview rendering
+      PREVIEW_WIDTH: 400,        // max preview width in pixels
+      PREVIEW_HEIGHT: 300,       // max preview height in pixels
+
+      init() {
+        // Create the preview container
+        this.container = document.createElement('div');
+        this.container.className = 'link-preview';
+        this.container.innerHTML = `
+          <canvas class="link-preview-canvas"></canvas>
+          <div class="link-preview-url"></div>
+          <div class="link-preview-loading">Loading preview...</div>
+        `;
+        document.body.appendChild(this.container);
+
+        this.canvas = this.container.querySelector('.link-preview-canvas');
+        this.urlEl = this.container.querySelector('.link-preview-url');
+        this.loadingEl = this.container.querySelector('.link-preview-loading');
+
+        // Add global mouse move listener to track position for preview placement
+        document.addEventListener('mousemove', (e) => {
+          if (this.container.classList.contains('visible')) {
+            this.positionAt(e.clientX, e.clientY);
+          }
+        });
+      },
+
+      // Attach hover listeners to all links in a page's annotation layer
+      attachToPage(pdfLayer) {
+        if (!pdfLayer) return;
+
+        const links = pdfLayer.querySelectorAll('.linkAnnotation a, section.linkAnnotation a');
+        links.forEach(link => {
+          if (link.dataset.previewBound) return;
+          link.dataset.previewBound = '1';
+
+          link.addEventListener('mouseenter', (e) => this.onLinkEnter(e, link));
+          link.addEventListener('mouseleave', () => this.onLinkLeave());
+        });
+      },
+
+      onLinkEnter(e, link) {
+        this.currentLink = link;
+        clearTimeout(this.hoverTimeout);
+
+        this.hoverTimeout = setTimeout(() => {
+          if (this.currentLink === link) {
+            this.showPreview(link, e.clientX, e.clientY);
+          }
+        }, this.HOVER_DELAY);
+      },
+
+      onLinkLeave() {
+        clearTimeout(this.hoverTimeout);
+        this.currentLink = null;
+        this.hide();
+      },
+
+      async showPreview(link, x, y) {
+        const externalUrl = link.dataset.pdfExternalUrl;
+        const destJson = link.dataset.pdfDest;
+
+        if (externalUrl) {
+          // External link - just show the URL
+          this.showUrl(externalUrl, true);
+          this.positionAt(x, y);
+          this.container.classList.add('visible');
+        } else if (destJson) {
+          // Internal link - render a preview of the destination
+          this.showLoading();
+          this.positionAt(x, y);
+          this.container.classList.add('visible');
+
+          try {
+            let dest = destJson;
+            try { dest = JSON.parse(destJson); } catch (_) {}
+            await this.renderDestinationPreview(dest);
+          } catch (err) {
+            console.warn('Failed to render link preview:', err);
+            this.hide();
+          }
+        }
+      },
+
+      showUrl(url, isExternal) {
+        this.canvas.style.display = 'none';
+        this.loadingEl.style.display = 'none';
+        this.urlEl.style.display = 'block';
+        this.urlEl.textContent = url;
+        this.urlEl.className = 'link-preview-url' + (isExternal ? ' external' : '');
+      },
+
+      showLoading() {
+        this.canvas.style.display = 'none';
+        this.urlEl.style.display = 'none';
+        this.loadingEl.style.display = 'block';
+      },
+
+      async renderDestinationPreview(dest) {
+        if (!pdfDoc) return;
+
+        // Get the destination details
+        let explicitDest;
+        if (typeof dest === 'string') {
+          explicitDest = await pdfDoc.getDestination(dest);
+        } else if (Array.isArray(dest)) {
+          explicitDest = dest;
+        } else {
+          explicitDest = await pdfDoc.getDestination(dest);
+        }
+
+        if (!explicitDest) {
+          this.hide();
+          return;
+        }
+
+        const ref = explicitDest[0];
+        const pageIndex = await pdfDoc.getPageIndex(ref);
+        const pageNum = pageIndex + 1;
+
+        // Check cache first
+        const cacheKey = `${pageNum}-${JSON.stringify(explicitDest)}`;
+        if (this.previewCache.has(cacheKey)) {
+          this.displayCachedPreview(this.previewCache.get(cacheKey));
+          return;
+        }
+
+        const page = await pdfDoc.getPage(pageNum);
+        const baseViewport = page.getViewport({ scale: 1 });
+
+        // Parse destination to get Y position (if available)
+        // Destination format: [ref, /XYZ, left, top, zoom] or similar
+        let destY = 0;
+        const destType = explicitDest[1]?.name || explicitDest[1];
+        if (destType === 'XYZ' && explicitDest[3] !== null) {
+          destY = baseViewport.height - explicitDest[3]; // Convert from PDF coords
+        } else if (destType === 'FitH' && explicitDest[2] !== null) {
+          destY = baseViewport.height - explicitDest[2];
+        }
+
+        // Calculate preview region
+        const previewScale = this.PREVIEW_SCALE;
+        const previewViewport = page.getViewport({ scale: previewScale });
+
+        // We want to show a region around the destination point
+        const regionHeight = this.PREVIEW_HEIGHT / previewScale;
+        const regionWidth = Math.min(baseViewport.width, this.PREVIEW_WIDTH / previewScale);
+
+        // Center the preview vertically on the destination, with some offset to show context
+        const startY = Math.max(0, destY - regionHeight * 0.2);
+        const endY = Math.min(baseViewport.height, startY + regionHeight);
+        const actualHeight = endY - startY;
+
+        // Render to canvas
+        const canvas = document.createElement('canvas');
+        const ctx = canvas.getContext('2d');
+        const outputWidth = Math.ceil(regionWidth * previewScale);
+        const outputHeight = Math.ceil(actualHeight * previewScale);
+
+        canvas.width = outputWidth;
+        canvas.height = outputHeight;
+
+        // Render the page
+        const renderViewport = page.getViewport({ scale: previewScale });
+        const fullCanvas = document.createElement('canvas');
+        const fullCtx = fullCanvas.getContext('2d');
+        fullCanvas.width = Math.ceil(renderViewport.width);
+        fullCanvas.height = Math.ceil(renderViewport.height);
+
+        await page.render({
+          canvasContext: fullCtx,
+          viewport: renderViewport
+        }).promise;
+
+        // Extract the region we want
+        const srcY = Math.floor(startY * previewScale);
+        const srcX = 0;
+        ctx.drawImage(
+          fullCanvas,
+          srcX, srcY, outputWidth, outputHeight,
+          0, 0, outputWidth, outputHeight
+        );
+
+        // Cache the result
+        const imageData = canvas.toDataURL('image/png');
+        this.previewCache.set(cacheKey, { imageData, width: outputWidth, height: outputHeight });
+
+        // Display if still hovering the same link
+        if (this.currentLink) {
+          this.displayPreviewCanvas(canvas, outputWidth, outputHeight);
+        }
+      },
+
+      displayCachedPreview(cached) {
+        const img = new Image();
+        img.onload = () => {
+          this.canvas.width = cached.width;
+          this.canvas.height = cached.height;
+          this.canvas.getContext('2d').drawImage(img, 0, 0);
+          this.canvas.style.display = 'block';
+          this.canvas.style.width = cached.width + 'px';
+          this.canvas.style.height = cached.height + 'px';
+          this.loadingEl.style.display = 'none';
+          this.urlEl.style.display = 'none';
+        };
+        img.src = cached.imageData;
+      },
+
+      displayPreviewCanvas(srcCanvas, width, height) {
+        this.canvas.width = width;
+        this.canvas.height = height;
+        this.canvas.getContext('2d').drawImage(srcCanvas, 0, 0);
+        this.canvas.style.display = 'block';
+        this.canvas.style.width = width + 'px';
+        this.canvas.style.height = height + 'px';
+        this.loadingEl.style.display = 'none';
+        this.urlEl.style.display = 'none';
+      },
+
+      positionAt(x, y) {
+        const padding = 15;
+        const viewportWidth = window.innerWidth;
+        const viewportHeight = window.innerHeight;
+        const rect = this.container.getBoundingClientRect();
+
+        // Position to the right of cursor by default
+        let left = x + padding;
+        let top = y + padding;
+
+        // If would overflow right, position to the left
+        if (left + rect.width > viewportWidth - padding) {
+          left = x - rect.width - padding;
+        }
+
+        // If would overflow bottom, position above
+        if (top + rect.height > viewportHeight - padding) {
+          top = y - rect.height - padding;
+        }
+
+        // Ensure we don't go off-screen
+        left = Math.max(padding, Math.min(left, viewportWidth - rect.width - padding));
+        top = Math.max(padding, Math.min(top, viewportHeight - rect.height - padding));
+
+        this.container.style.left = left + 'px';
+        this.container.style.top = top + 'px';
+      },
+
+      hide() {
+        this.container.classList.remove('visible');
+      },
+
+      // Clear cache when document changes
+      clearCache() {
+        this.previewCache.clear();
+      }
+    };
+
+    // Initialize link preview on DOMContentLoaded
+    document.addEventListener('DOMContentLoaded', () => {
+      linkPreview.init();
+    });
+
     let loadErrorBanner = document.getElementById('loadErrorBanner');
     let loadErrorMessage = document.getElementById('loadErrorMessage');
     let loadErrorCopy = document.getElementById('loadErrorCopy');
@@ -891,6 +1169,8 @@ function goToPageNumber(n){
         }
         if (slot.pdfRenderToken === renderToken) {
           slot.pdfAnnotationLayer = layer;
+          // Attach hover preview listeners to links
+          linkPreview.attachToPage(slot.pdfLayer);
         }
       } catch (err) {
         if (!(err && err.name === 'RenderingCancelledException')) {
@@ -1205,6 +1485,7 @@ function goToPageNumber(n){
       annotations = {};
       nextAnnoId = 1;
       deletedPdfThreads.length = 0;
+      linkPreview.clearCache();
 
       await importPdfComments();
 

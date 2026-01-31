@@ -1058,6 +1058,59 @@
 #printContainer {
   display: none;
 }
+
+/* Link hover preview tooltip */
+.link-preview {
+  position: fixed;
+  z-index: 150;
+  background: #fff;
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.25);
+  font-family: var(--font-sans);
+  max-width: 420px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.15s ease;
+  overflow: hidden;
+}
+
+.link-preview.visible {
+  opacity: 1;
+}
+
+.link-preview-canvas {
+  display: block;
+  max-width: 400px;
+  max-height: 300px;
+  border-radius: 7px 7px 0 0;
+}
+
+.link-preview-url {
+  padding: 10px 14px;
+  font-size: 0.8rem;
+  color: #555;
+  word-break: break-all;
+  max-width: 400px;
+  line-height: 1.4;
+}
+
+.link-preview-url.external {
+  color: #2563eb;
+  border-radius: 7px;
+}
+
+.link-preview-loading {
+  padding: 20px 30px;
+  color: #888;
+  font-size: 0.85rem;
+}
+
+/* Subtle highlight on link hover */
+.annotationLayer .linkAnnotation > a:hover,
+.annotationLayer section.linkAnnotation > a:hover {
+  background: rgba(37, 99, 235, 0.08);
+}
 </style>
 </head>
 
